@@ -1,0 +1,1367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Prototype</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #000; overflow: hidden; }
+    canvas { display: block; }
+
+    #hud {
+      position: fixed; top: 16px; left: 16px;
+      color: #00ff88; font-family: 'Courier New', monospace;
+      font-size: 12px; letter-spacing: 1px;
+      text-shadow: 0 0 6px #00ff88; line-height: 2;
+    }
+    #hud-alert  { color: #ff4444; text-shadow: 0 0 10px #ff4444; font-size: 14px; }
+    #hud-bars   { margin-top: 6px; line-height: 1.7; }
+    .bar-label  { display: inline-block; width: 10ch; }
+    .state-patrol     { color: #00ff88; }
+    .state-suspicious { color: #ffcc00; text-shadow: 0 0 6px #ffcc00; }
+    .state-alerted    { color: #ff3300; text-shadow: 0 0 10px #ff3300; }
+
+    #crosshair {
+      position: fixed; top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      color: #00ff8877; font-size: 18px;
+      font-family: monospace; pointer-events: none;
+    }
+
+    #overlay {
+      position: fixed; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(0,0,0,0.88);
+      color: #00ff88; font-family: 'Courier New', monospace;
+      text-align: center; line-height: 2.4; font-size: 14px;
+      letter-spacing: 1px;
+    }
+    #overlay h2 { font-size: 22px; margin-bottom: 12px; text-shadow: 0 0 16px #00ff88; }
+    #overlay kbd {
+      background: #0d1f0d; border: 1px solid #00ff8855;
+      padding: 1px 7px; border-radius: 3px; font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+
+<div id="hud">
+  <div id="hud-stance">[ STANDING ]</div>
+  <div id="hud-invert">[ INVERT Y: OFF ]</div>
+  <div id="hud-debug">[ DEBUG: OFF ]</div>
+  <div id="hud-nv">[ NV: OFF ]</div>
+  <div id="hud-alert"></div>
+  <div id="hud-bars">
+    <div><span class="bar-label">EXPOSURE</span> <span id="hud-exp-bar"></span></div>
+    <div><span class="bar-label">SUSPICION</span> <span id="hud-cur-bar"></span></div>
+    <div id="hud-state" class="state-patrol">STATE: PATROL</div>
+  </div>
+</div>
+<div id="crosshair">·</div>
+<div id="overlay">
+  <div>
+    <h2>// PROTOTYPE //</h2>
+    <kbd>Click</kbd> to enter &nbsp;|&nbsp; <kbd>ESC</kbd> release<br>
+    <kbd>W A S D</kbd> move &nbsp;|&nbsp; <kbd>Mouse</kbd> look<br>
+    <kbd>Shift</kbd> run &nbsp;|&nbsp; <kbd>C</kbd> crouch<br>
+    <kbd>I</kbd> invert mouse Y<br>
+    <kbd>2</kbd> night vision<br>
+    <kbd>F1</kbd> toggle debug view
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+'use strict';
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  CONSTANTS
+//  Single source of truth for all tunable values.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const CFG = Object.freeze({
+  room: {
+    halfW:  9,
+    halfD:  5.5,
+    height: 4,
+  },
+  door: {
+    x0: 6.0, x1: 7.2,  // x extent of opening
+    top: 2.3,           // height of opening
+  },
+  cover: [
+    // [width, depth, cx, cz]  — low walls the player can hide behind
+    [3.0, 0.3, -4.0,  1.0],
+    [0.3, 2.5,  2.5, -2.5],
+    [2.0, 0.3, -1.0, -3.8],
+    [0.3, 2.0,  5.5,  1.5],
+  ],
+  coverHeight: 1.0,     // matches player crouch height → full cover when crouching
+
+  player: {
+    standH:       1.75,
+    crouchH:      0.95,
+    width:        0.45,
+    crouchSpeed:  1.4,
+    standSpeed:   3.8,
+    runSpeed:     7.2,
+    eyeStand:     1.55, // eye height when standing
+    eyeCrouch:    0.75, // eye height when crouching
+    crouchLerp:   10,   // lerp speed for height transition
+  },
+
+  enemy: {
+    fovDeg:      110,            // normal horizontal FOV
+    chaseFovDeg: 50,             // tunnel vision while sprinting
+    viewDist:    8,
+    eyeH:        1.55,
+    scanSpeed:   0.5,
+    scanRange:   0.6 * Math.PI,
+  },
+
+  camera: {
+    dist:     3.0,
+    pitchMin: -0.55,
+    pitchMax:  0.4,
+    fov:       72,
+  },
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  RENDERER / SCENE / CAMERA
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled   = true;
+renderer.shadowMap.type      = THREE.PCFSoftShadowMap;
+renderer.toneMapping         = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x04040a);
+scene.fog = new THREE.FogExp2(0x04040a, 0.055);
+
+const camera = new THREE.PerspectiveCamera(
+  CFG.camera.fov, window.innerWidth / window.innerHeight, 0.05, 80
+);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  LIGHTING
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// Tiny ambient fill so absolute-black areas don't look like a void
+scene.add(new THREE.AmbientLight(0x0a0a18, 0.3));
+
+// Light definitions — drive Three.js SpotLights AND the exposure raycasting simulation.
+// SpotLights pointing straight down cost 1 shadow pass each vs 6 for PointLights.
+// [x,    y,    z,     color,    intensity, range, coneAngle, simIntensity]
+const LIGHT_DEFS = [
+  [-5.5,  3.5, -2.5,  0xaabbdd,  4.5,  6.5,  0.95,  1.0],  // back-left (near enemy)
+  [ 2.5,  3.5,  1.5,  0x99aace,  4.0,  6.0,  0.95,  0.9],  // center
+  [ 7.0,  3.5,  4.2,  0xffcc88,  5.0,  6.5,  0.95,  1.0],  // near door (warm)
+];
+
+const sceneLights = [];
+
+LIGHT_DEFS.forEach(([x, y, z, color, intensity, range, angle, simInt]) => {
+  // SpotLight aimed straight down — 1 shadow render instead of 6 (cubemap faces)
+  const light = new THREE.SpotLight(color, intensity, range, angle, 0.35, 1.5);
+  light.position.set(x, y, z);
+
+  // Target directly below the fixture
+  light.target.position.set(x, 0, z);
+  scene.add(light.target);
+
+  light.castShadow              = true;
+  light.shadow.mapSize.set(512, 512);   // 512 is plenty for a downward cone
+  light.shadow.camera.near      = 0.5;
+  light.shadow.camera.far       = range;
+  light.shadow.bias             = -0.002;
+  scene.add(light);
+
+  // Visible bulb
+  const bulb = new THREE.Mesh(
+    new THREE.SphereGeometry(0.055, 7, 5),
+    new THREE.MeshBasicMaterial({ color })
+  );
+  bulb.position.set(x, y, z);
+  scene.add(bulb);
+
+  // Lamp shade (suggests direction, helps player read light sources)
+  const shade = new THREE.Mesh(
+    new THREE.ConeGeometry(0.18, 0.22, 7, 1, true),
+    new THREE.MeshStandardMaterial({ color: 0x1a1a28, side: THREE.BackSide, roughness: 1 })
+  );
+  shade.position.set(x, y + 0.1, z);
+  scene.add(shade);
+
+  sceneLights.push({ pos: new THREE.Vector3(x, y, z), intensity: simInt, range });
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  MATERIALS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const MAT = {
+  floor:    new THREE.MeshStandardMaterial({ color: 0x1a1a2a, roughness: 1.0 }),
+  ceiling:  new THREE.MeshStandardMaterial({ color: 0x0d0d18, roughness: 1.0 }),
+  wall:     new THREE.MeshStandardMaterial({ color: 0x1e2535, roughness: 1.0 }),
+  cover:    new THREE.MeshStandardMaterial({ color: 0x28303f, roughness: 0.9 }),
+  doorVoid: new THREE.MeshStandardMaterial({ color: 0x050508, roughness: 1.0 }),
+
+  player: {
+    body:     new THREE.MeshStandardMaterial({ color: 0x1a2a3a, roughness: 0.9 }),
+    head:     new THREE.MeshStandardMaterial({ color: 0x2a3a4a, roughness: 0.8 }),
+    detected: new THREE.MeshStandardMaterial({ color: 0xcc2211, roughness: 0.9, emissive: 0x440000 }),
+  },
+
+  enemy: {
+    // Emissive ensures the enemy is always readable even in pitch-black areas.
+    // Keep the value punchy enough to survive fog + dark surroundings.
+    body: new THREE.MeshStandardMaterial({ color: 0x3a2a1a, roughness: 0.9, emissive: 0x5a3010, emissiveIntensity: 3.5 }),
+    head: new THREE.MeshStandardMaterial({ color: 0x4a3a2a, roughness: 0.8, emissive: 0x5a3010, emissiveIntensity: 3.5 }),
+  },
+
+  // Flat floor cone — only visible in debug mode
+  cone: {
+    clear:      new THREE.MeshBasicMaterial({ color: 0x00ff88, transparent: true, opacity: 0.13, side: THREE.DoubleSide, depthWrite: false }),
+    suspicious: new THREE.MeshBasicMaterial({ color: 0xffcc00, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false }),
+    alerted:    new THREE.MeshBasicMaterial({ color: 0xff3300, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false }),
+  },
+
+  // 3D light beam — always visible
+  beam: {
+    clear:      new THREE.MeshBasicMaterial({ color: 0xaaccff, transparent: true, opacity: 0.07, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending }),
+    suspicious: new THREE.MeshBasicMaterial({ color: 0xffcc00, transparent: true, opacity: 0.14, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending }),
+    alerted:    new THREE.MeshBasicMaterial({ color: 0xff5522, transparent: true, opacity: 0.22, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending }),
+  },
+};
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  WORLD — helpers
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/** Meshes that block vision raycasts (walls + cover walls). */
+const occluders = [];
+
+/**
+ * Create and add a box mesh to the scene.
+ * @param {number[]} size      - [w, h, d]
+ * @param {number[]} pos       - [x, y, z]
+ * @param {THREE.Material} mat
+ * @param {boolean} [occlude]  - add to occluders list
+ */
+function spawnBox(size, pos, mat, occlude = false) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), mat);
+  mesh.position.set(...pos);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  if (occlude) occluders.push(mesh);
+  return mesh;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  WORLD — room
+// ═══════════════════════════════════════════════════════════════════════════════
+
+(function buildRoom() {
+  const { halfW, halfD, height } = CFG.room;
+  const { x0, x1, top } = CFG.door;
+  const W = halfW * 2, D = halfD * 2;
+
+  // Floor + grid
+  const floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(W, D), MAT.floor);
+  floorMesh.rotation.x = -Math.PI / 2;
+  floorMesh.receiveShadow = true;
+  scene.add(floorMesh);
+
+  const grid = new THREE.GridHelper(W, 18, 0x1e2a3a, 0x131822);
+  grid.position.y = 0.003;
+  scene.add(grid);
+
+  // Ceiling
+  spawnBox([W, 0.1, D], [0, height, 0], MAT.ceiling);
+
+  // Back wall
+  spawnBox([W, height, 0.2], [0, height / 2, -halfD], MAT.wall, true);
+  // Left wall
+  spawnBox([0.2, height, D], [-halfW, height / 2, 0], MAT.wall, true);
+  // Right wall
+  spawnBox([0.2, height, D], [halfW, height / 2, 0], MAT.wall, true);
+
+  // Front wall — three segments around door opening
+  const leftSegW  = x0 - (-halfW);
+  const rightSegW = halfW - x1;
+  const lintelH   = height - top;
+  const doorCx    = (x0 + x1) / 2;
+
+  spawnBox([leftSegW,  height,  0.2], [-halfW + leftSegW / 2, height / 2, halfD], MAT.wall, true);
+  spawnBox([rightSegW, height,  0.2], [x1 + rightSegW / 2,   height / 2, halfD], MAT.wall, true);
+  spawnBox([x1 - x0,  lintelH, 0.2], [doorCx, top + lintelH / 2, halfD],         MAT.wall, true);
+
+  // Dark fill in door opening (visual only, no collision/occlusion)
+  spawnBox([x1 - x0, top, 0.05], [doorCx, top / 2, halfD + 0.05], MAT.doorVoid);
+}());
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  WORLD — cover
+// ═══════════════════════════════════════════════════════════════════════════════
+
+(function buildCover() {
+  const h = CFG.coverHeight;
+  CFG.cover.forEach(([w, d, cx, cz]) => {
+    spawnBox([w, h, d], [cx, h / 2, cz], MAT.cover, true);
+  });
+}());
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  PLAYER
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const player = (() => {
+  const group = new THREE.Group();
+
+  const body = new THREE.Mesh(
+    new THREE.BoxGeometry(CFG.player.width, 1, 0.28),
+    MAT.player.body
+  );
+  body.castShadow = true;
+  group.add(body);
+
+  const head = new THREE.Mesh(
+    new THREE.BoxGeometry(0.28, 0.28, 0.28),
+    MAT.player.head
+  );
+  head.castShadow = true;
+  group.add(head);
+
+  scene.add(group);
+
+  return {
+    // scene objects
+    group, body, head,
+
+    // transform
+    pos:       new THREE.Vector3(0, 0, 1),
+    yaw:       0,
+    pitch:     -0.25,
+
+    // state
+    crouching: false,
+    currentH:  CFG.player.standH,
+    invertY:   false,
+    detected:  false,
+    vel:       new THREE.Vector3(), // velocity derived from position delta each frame
+  };
+})();
+
+function playerEyePos() {
+  const eyeH = player.crouching ? CFG.player.eyeCrouch : CFG.player.eyeStand;
+  return new THREE.Vector3(player.pos.x, eyeH, player.pos.z);
+}
+
+function updatePlayerMesh() {
+  const bodyH = player.currentH * 0.72;
+  player.body.scale.y = bodyH;
+  player.body.position.y = bodyH / 2;
+  player.head.position.y = bodyH + 0.16;
+  player.body.material = player.detected ? MAT.player.detected : MAT.player.body;
+  player.group.position.copy(player.pos);
+  player.group.rotation.y = player.yaw;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  ENEMY
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * Build a flat fan geometry for the vision cone.
+ * Apex at origin, sweeps forward (-Z local), lies on XZ plane.
+ */
+function buildConeMesh(fovRad, dist, segments = 48) {
+  const positions = [0, 0, 0]; // apex
+  const half = fovRad / 2;
+  for (let i = 0; i <= segments; i++) {
+    const a = -half + fovRad * (i / segments);
+    positions.push(Math.sin(a) * dist, 0, -Math.cos(a) * dist);
+  }
+  const indices = [];
+  for (let i = 0; i < segments; i++) indices.push(0, i + 1, i + 2);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  return new THREE.Mesh(geo, MAT.cone.clear);
+}
+
+const EnemyState = Object.freeze({
+  PATROL:       'patrol',
+  INVESTIGATING:'investigating', // heard a noise, going to check it out
+  SUSPICIOUS:   'suspicious',   // has visual, curiosity building
+  CONFIRMING:   'confirming',   // "is that...?" freeze before sprinting
+  CHASING:      'chasing',      // full sprint, tunnel vision, predictive
+  SEARCHING:    'searching',    // lost sight, overshoots, sweeps
+});
+
+const enemy = (() => {
+  const group = new THREE.Group();
+  group.position.set(-3, 0, -2);
+
+  const bodyH = CFG.enemy.eyeH * 0.72;
+
+  const body = new THREE.Mesh(
+    new THREE.BoxGeometry(0.45, bodyH, 0.28),
+    MAT.enemy.body
+  );
+  body.position.y = bodyH / 2;
+  body.castShadow = true;
+  group.add(body);
+
+  const head = new THREE.Mesh(
+    new THREE.BoxGeometry(0.28, 0.28, 0.28),
+    MAT.enemy.head
+  );
+  head.position.y = bodyH + 0.16;
+  head.castShadow = true;
+  group.add(head);
+
+  // Flat floor cone — child of group so it rotates with the enemy
+  const fovRad = THREE.MathUtils.degToRad(CFG.enemy.fovDeg);
+  const cone   = buildConeMesh(fovRad, CFG.enemy.viewDist);
+  cone.position.y = 0.06; // just above floor
+  cone.visible    = false; // shown only in debug mode
+  group.add(cone);
+
+  // 3D beam — CylinderGeometry is along Y; we rotate it to point in -Z (forward).
+  // topRadius = wide end (far), bottomRadius = narrow end (near eye).
+  // After rotateX(+90°), the top cap faces -Z (forward).
+  const dist    = CFG.enemy.viewDist;
+  const beamGeo = new THREE.CylinderGeometry(
+    Math.tan(fovRad / 2) * dist * 0.5,  // far radius  (top after rotation = forward)
+    0.04,                                 // near radius (bottom = eye)
+    dist, 16, 1, true                     // open-ended so interior isn't filled
+  );
+  const beam = new THREE.Mesh(beamGeo, MAT.beam.clear);
+  beam.rotation.x = Math.PI / 2;        // tilt so it points forward (-Z)
+  beam.position.set(0, CFG.enemy.eyeH, -dist / 2); // centre along its length
+  group.add(beam);
+
+  scene.add(group);
+
+  // The beam is offset 4 m from the group origin so its bounding sphere is huge
+  // and wildly off-centre — Three.js frustum-culls it (and sometimes the siblings)
+  // incorrectly. Disable culling for every object in the group.
+  group.traverse(obj => { obj.frustumCulled = false; });
+
+  // SpotLight that casts from the enemy eye toward where it's looking.
+  // The target is a plain Object3D updated every frame in updateEnemy().
+  const spotTarget = new THREE.Object3D();
+  scene.add(spotTarget);
+
+  const spotlight = new THREE.SpotLight(0x99bbff, 2.5, dist * 1.1,
+    THREE.MathUtils.degToRad(CFG.enemy.fovDeg / 2 * 0.7), 0.6, 2);
+  spotlight.position.set(0, CFG.enemy.eyeH, 0);
+  spotlight.target = spotTarget;
+  spotlight.castShadow = false;
+  group.add(spotlight);
+
+  // Small equipment light — gives the enemy a faint warm glow so they're always
+  // readable in dark areas, like a status LED on their gear
+  const equipLight = new THREE.PointLight(0xff6622, 1.2, 2.5);
+  equipLight.position.set(0, CFG.enemy.eyeH * 0.6, 0.15);
+  group.add(equipLight);
+
+  return {
+    group, cone, beam, spotlight, spotTarget,
+
+    // patrol
+    yaw:     0,
+    scanDir: 1,
+
+    // state machine
+    state:            EnemyState.PATROL,
+    curiosity:        0,
+    lastKnownYaw:     0,
+    lastKnownPos:     new THREE.Vector3(0, 0, 1),
+    resumeTimer:      0,
+    confirmTimer:     0,
+    chaseTimer:       0,
+    lostSightTimer:   0,
+    forgetTimer:      0,
+    searchRotDir:     1,
+    searchAngleLeft:  0,
+
+    // patrol route
+    waypointIdx:      0,
+    waypointPause:    0,  // s remaining at current waypoint
+
+    // investigation (noise)
+    investigatePos:   new THREE.Vector3(),
+    investigateTimer: 0,
+
+    // searching overshoot
+    searchAnchor:     new THREE.Vector3(), // point enemy moves to first when searching
+
+    // output consumed by HUD / player mesh
+    canSee:     false,
+    exposure:   0,
+  };
+})();
+
+const raycaster = new THREE.Raycaster();
+
+
+// ─── ENEMY STATE MACHINE ─────────────────────────────────────────────────────
+
+const DETECTION = Object.freeze({
+  // --- curiosity ---
+  fillRateMin:      0.06,
+  fillRateMax:      2.2,
+  drainRate:        0.22,
+  resumeDelay:      3.0,
+
+  // --- hearing ---
+  hearingRange:     5.5,   // m: running footsteps audible within this radius
+  hearingCrouch:    0,     // crouching is silent
+  investigatePause: 2.5,   // s standing at noise source before giving up
+
+  // --- confirmation ---
+  confirmDelay:     0.75,
+
+  // --- movement ---
+  walkSpeed:        1.6,
+  patrolSpeed:      1.1,   // slower, relaxed walk on patrol route
+  runSpeed:         4.8,
+  jogSpeed:         2.2,
+  chaseFatigue:     5.0,
+  fatigueLerp:      4.0,
+
+  // --- prediction ---
+  predictTime:      0.55,  // s: how far ahead enemy leads the player while chasing
+
+  // --- lose track ---
+  lostSightBase:    1.4,
+  coverLostMult:    4.0,
+  lostThreshold:    0.15,
+
+  // --- forget ---
+  forgetMin:        13,
+  forgetMax:        17,
+
+  // --- turning ---
+  turnSpeed:        2.4,   // rad/s base turn rate
+});
+
+/**
+ * Smooth shortest-path rotation step (handles ±π wrap).
+ * @returns new yaw after stepping at most maxStep radians toward target.
+ */
+// Precomputed AABB for every cover wall — shared by player and enemy collision.
+const coverBounds = CFG.cover.map(([w, d, cx, cz]) => ({
+  minX: cx - w / 2, maxX: cx + w / 2,
+  minZ: cz - d / 2, maxZ: cz + d / 2,
+}));
+
+/**
+ * Push (x, z) out of any cover wall it overlaps, given entity half-width hw.
+ * Uses minimum-penetration-depth axis to choose the push direction.
+ */
+function resolveCovers(x, z, hw) {
+  for (const b of coverBounds) {
+    const ex0 = b.minX - hw, ex1 = b.maxX + hw;
+    const ez0 = b.minZ - hw, ez1 = b.maxZ + hw;
+    if (x <= ex0 || x >= ex1 || z <= ez0 || z >= ez1) continue;
+
+    const dLeft  = x - ex0, dRight = ex1 - x;
+    const dFront = z - ez0, dBack  = ez1 - z;
+    const min = Math.min(dLeft, dRight, dFront, dBack);
+
+    if      (min === dLeft)  x = ex0;
+    else if (min === dRight) x = ex1;
+    else if (min === dFront) z = ez0;
+    else                     z = ez1;
+  }
+  return { x, z };
+}
+
+function turnToward(current, target, maxStep) {
+  let diff = target - current;
+  diff = ((diff + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+  return current + Math.sign(diff) * Math.min(Math.abs(diff), maxStep);
+}
+
+/**
+ * Move the enemy toward a world-space target at the given speed.
+ * Returns the remaining distance before this call.
+ */
+function moveEnemyToward(target, speed, dt) {
+  const ex = enemy.group.position.x;
+  const ez = enemy.group.position.z;
+  const dx = target.x - ex;
+  const dz = target.z - ez;
+  const dist = Math.sqrt(dx * dx + dz * dz);
+  if (dist < 0.15) return dist;
+
+  const step = Math.min(speed * dt, dist);
+  const { halfW, halfD } = CFG.room;
+  const hw = 0.28;
+  let nx = THREE.MathUtils.clamp(ex + (dx / dist) * step, -halfW + hw, halfW - hw);
+  let nz = THREE.MathUtils.clamp(ez + (dz / dist) * step, -halfD + hw, halfD - hw);
+  const resolved = resolveCovers(nx, nz, hw);
+  enemy.group.position.x = resolved.x;
+  enemy.group.position.z = resolved.z;
+  return dist;
+}
+
+/**
+ * Sample how exposed the player is to the scene lights (0 = pitch black, 1 = fully lit).
+ * Raycasts from the player eye to each light; walls and cover walls cast shadows.
+ */
+function computePlayerExposure() {
+  const eye = playerEyePos();
+  let total = 0;
+
+  for (const light of sceneLights) {
+    const toLight = new THREE.Vector3().subVectors(light.pos, eye);
+    const dist    = toLight.length();
+    if (dist >= light.range) continue;
+
+    // Quadratic falloff — each light contributes 0..intensity (intensity ≤ 1)
+    const falloff = 1 - dist / light.range;
+    raycaster.set(eye, toLight.normalize());
+    raycaster.far = dist - 0.1;
+    if (raycaster.intersectObjects(occluders, false).length === 0) {
+      total += light.intensity * falloff * falloff;
+    }
+  }
+
+  // Clamp to [0,1] — being under one light at close range reaches ~1
+  return Math.min(1, total);
+}
+
+
+/**
+ * Returns true if the enemy has an unobstructed sightline to the player.
+ * @param {number} fovDeg - override FOV (defaults to normal patrol FOV)
+ */
+function checkEnemyVision(fovDeg = CFG.enemy.fovDeg) {
+  const eye = new THREE.Vector3(
+    enemy.group.position.x, CFG.enemy.eyeH, enemy.group.position.z
+  );
+  const toPlayer = new THREE.Vector3().subVectors(playerEyePos(), eye);
+  const dist     = toPlayer.length();
+
+  if (dist > CFG.enemy.viewDist) return false;
+
+  const forward = new THREE.Vector3(-Math.sin(enemy.yaw), 0, -Math.cos(enemy.yaw));
+  const flat    = new THREE.Vector3(toPlayer.x, 0, toPlayer.z).normalize();
+  if (forward.dot(flat) < Math.cos(THREE.MathUtils.degToRad(fovDeg / 2))) return false;
+
+  raycaster.set(eye, toPlayer.normalize());
+  raycaster.far = dist - 0.15;
+  return raycaster.intersectObjects(occluders, false).length === 0;
+}
+
+/**
+ * Returns true if a wall or cover is blocking the direct path between enemy and player.
+ * Used to decide how fast the enemy loses track during a chase.
+ */
+function isPlayerOccluded() {
+  const eye = new THREE.Vector3(
+    enemy.group.position.x, CFG.enemy.eyeH, enemy.group.position.z
+  );
+  const toPlayer = new THREE.Vector3().subVectors(playerEyePos(), eye);
+  raycaster.set(eye, toPlayer.normalize());
+  raycaster.far = toPlayer.length() - 0.15;
+  return raycaster.intersectObjects(occluders, false).length > 0;
+}
+
+// Patrol route — enemy walks between these points in order
+const PATROL_WAYPOINTS = [
+  new THREE.Vector3(-3.0, 0, -2.0),
+  new THREE.Vector3( 2.0, 0,  1.5),
+  new THREE.Vector3(-5.0, 0,  3.5),
+];
+
+function updateEnemy(dt) {
+  const { PATROL, INVESTIGATING, SUSPICIOUS, CONFIRMING, CHASING, SEARCHING } = EnemyState;
+
+  // Re-apply every frame — material swaps in Three.js r128 can silently reset
+  // per-object render flags, and the beam's huge off-centre bounding sphere
+  // causes incorrect frustum culling when the enemy is near the camera edge.
+  enemy.group.traverse(obj => { obj.frustumCulled = false; });
+
+  // ── World sample ─────────────────────────────────────────────────────────────
+  enemy.exposure = computePlayerExposure();
+
+  // Tunnel vision while sprinting — sidestep into darkness to break pursuit
+  const activeFov = (enemy.state === CHASING) ? CFG.enemy.chaseFovDeg : CFG.enemy.fovDeg;
+  const inCone    = checkEnemyVision(activeFov);
+
+  // Hearing — running emits footsteps detectable within hearingRange
+  const playerRunning = !player.crouching && keys['ShiftLeft'];
+  const distToPlayer  = enemy.group.position.distanceTo(
+    new THREE.Vector3(player.pos.x, 0, player.pos.z)
+  );
+  const canHear = playerRunning && distToPlayer < DETECTION.hearingRange;
+
+  // Refresh last known position + direction whenever enemy has eyes on player
+  if (inCone) {
+    enemy.lastKnownPos.set(player.pos.x, 0, player.pos.z);
+    const dx = player.pos.x - enemy.group.position.x;
+    const dz = player.pos.z - enemy.group.position.z;
+    enemy.lastKnownYaw = Math.atan2(-dx, -dz);
+  }
+
+  // ── Curiosity (PATROL / INVESTIGATING / SUSPICIOUS) ───────────────────────────
+  if (enemy.state === PATROL || enemy.state === INVESTIGATING || enemy.state === SUSPICIOUS) {
+    if (inCone) {
+      const rate = THREE.MathUtils.lerp(DETECTION.fillRateMin, DETECTION.fillRateMax, enemy.exposure);
+      enemy.curiosity = Math.min(1, enemy.curiosity + rate * dt);
+    } else {
+      enemy.curiosity = Math.max(0, enemy.curiosity - DETECTION.drainRate * dt);
+    }
+  }
+
+  // ── State transitions ─────────────────────────────────────────────────────────
+  switch (enemy.state) {
+
+    case PATROL:
+      if (enemy.curiosity > 0) {
+        enemy.state       = SUSPICIOUS;
+        enemy.resumeTimer = DETECTION.resumeDelay;
+      } else if (canHear) {
+        // Heard footsteps — go investigate without committing to full alert
+        enemy.state = INVESTIGATING;
+        enemy.investigatePos.set(player.pos.x, 0, player.pos.z);
+        const dx = player.pos.x - enemy.group.position.x;
+        const dz = player.pos.z - enemy.group.position.z;
+        enemy.lastKnownYaw   = Math.atan2(-dx, -dz);
+        enemy.investigateTimer = DETECTION.investigatePause;
+      }
+      break;
+
+    case INVESTIGATING:
+      if (inCone && enemy.curiosity > 0) {
+        // Got visual — escalate
+        enemy.state       = SUSPICIOUS;
+        enemy.resumeTimer = DETECTION.resumeDelay;
+      } else if (enemy.curiosity >= 1) {
+        enemy.state        = CONFIRMING;
+        enemy.confirmTimer = DETECTION.confirmDelay;
+      } else if (canHear) {
+        // Update noise source while still hearing
+        enemy.investigatePos.set(player.pos.x, 0, player.pos.z);
+        const dx = player.pos.x - enemy.group.position.x;
+        const dz = player.pos.z - enemy.group.position.z;
+        enemy.lastKnownYaw   = Math.atan2(-dx, -dz);
+        enemy.investigateTimer = DETECTION.investigatePause;
+      } else {
+        // Noise stopped — count down at the spot, then resume patrol
+        enemy.investigateTimer -= dt;
+        if (enemy.investigateTimer <= 0) enemy.state = PATROL;
+      }
+      break;
+
+    case SUSPICIOUS:
+      if (enemy.curiosity >= 1) {
+        enemy.state        = CONFIRMING;
+        enemy.confirmTimer = DETECTION.confirmDelay;
+      } else if (enemy.curiosity === 0) {
+        enemy.resumeTimer -= dt;
+        if (enemy.resumeTimer <= 0) enemy.state = PATROL;
+      } else {
+        enemy.resumeTimer = DETECTION.resumeDelay;
+      }
+      break;
+
+    case CONFIRMING:
+      enemy.confirmTimer -= dt;
+      if (enemy.confirmTimer <= 0) {
+        enemy.state        = CHASING;
+        enemy.chaseTimer   = 0;
+        enemy.lostSightTimer = 0;
+      }
+      break;
+
+    case CHASING:
+      enemy.chaseTimer += dt;
+      if (inCone) {
+        enemy.lostSightTimer = 0;
+      } else {
+        const loseRate = isPlayerOccluded() ? DETECTION.coverLostMult : 1.0;
+        enemy.lostSightTimer += (dt / DETECTION.lostSightBase) * loseRate;
+        if (enemy.lostSightTimer >= 1) {
+          // Compute overshoot anchor: continue in player's last movement direction
+          const velMag = Math.sqrt(player.vel.x ** 2 + player.vel.z ** 2);
+          if (velMag > 0.5) {
+            const over = Math.min(3.0, velMag * 0.6);
+            enemy.searchAnchor.set(
+              THREE.MathUtils.clamp(enemy.lastKnownPos.x + (player.vel.x / velMag) * over, -CFG.room.halfW + 0.5, CFG.room.halfW - 0.5),
+              0,
+              THREE.MathUtils.clamp(enemy.lastKnownPos.z + (player.vel.z / velMag) * over, -CFG.room.halfD + 0.5, CFG.room.halfD - 0.5)
+            );
+          } else {
+            enemy.searchAnchor.copy(enemy.lastKnownPos);
+          }
+          enemy.state          = SEARCHING;
+          enemy.chaseTimer     = 0;
+          enemy.lostSightTimer = 0;
+          enemy.forgetTimer    = DETECTION.forgetMin +
+            Math.random() * (DETECTION.forgetMax - DETECTION.forgetMin);
+          enemy.searchRotDir    = 1;
+          enemy.searchAngleLeft = Math.PI * 2;
+        }
+      }
+      break;
+
+    case SEARCHING:
+      if (inCone && enemy.exposure > DETECTION.lostThreshold) {
+        enemy.state          = CHASING;
+        enemy.chaseTimer     = 0;
+        enemy.lostSightTimer = 0;
+      } else {
+        enemy.forgetTimer -= dt;
+        if (enemy.forgetTimer <= 0) {
+          enemy.state     = PATROL;
+          enemy.curiosity = 0;
+        }
+      }
+      break;
+  }
+
+  // ── Per-state behaviour ───────────────────────────────────────────────────────
+  switch (enemy.state) {
+
+    case PATROL: {
+      // Walk between waypoints; pause and look around at each one
+      const wp = PATROL_WAYPOINTS[enemy.waypointIdx];
+      if (enemy.waypointPause > 0) {
+        enemy.waypointPause -= dt;
+        // Casual scan while waiting
+        enemy.yaw += CFG.enemy.scanSpeed * 0.6 * enemy.scanDir * dt;
+      } else {
+        const dist = moveEnemyToward(wp, DETECTION.patrolSpeed, dt);
+        const dx = wp.x - enemy.group.position.x;
+        const dz = wp.z - enemy.group.position.z;
+        if (Math.sqrt(dx * dx + dz * dz) > 0.3) {
+          enemy.yaw = turnToward(enemy.yaw, Math.atan2(-dx, -dz), DETECTION.turnSpeed * 0.8 * dt);
+        }
+        if (dist < 0.3) {
+          enemy.waypointIdx   = (enemy.waypointIdx + 1) % PATROL_WAYPOINTS.length;
+          enemy.waypointPause = 1.5 + Math.random();
+          enemy.scanDir       = Math.random() < 0.5 ? 1 : -1;
+        }
+      }
+      break;
+    }
+
+    case INVESTIGATING:
+      // Walk cautiously toward noise source, facing that direction
+      enemy.yaw = turnToward(enemy.yaw, enemy.lastKnownYaw, DETECTION.turnSpeed * dt);
+      moveEnemyToward(enemy.investigatePos, DETECTION.patrolSpeed * 1.2, dt);
+      break;
+
+    case SUSPICIOUS:
+      enemy.yaw = turnToward(enemy.yaw, enemy.lastKnownYaw, DETECTION.turnSpeed * dt);
+      moveEnemyToward(enemy.lastKnownPos, DETECTION.walkSpeed, dt);
+      break;
+
+    case CONFIRMING:
+      // Freeze — snap to face player for the "identifying target" beat
+      enemy.yaw = turnToward(enemy.yaw, enemy.lastKnownYaw, DETECTION.turnSpeed * 6 * dt);
+      break;
+
+    case CHASING: {
+      // Fatigue: full sprint → jog after chaseFatigue seconds
+      const fatigue = THREE.MathUtils.clamp(
+        (enemy.chaseTimer - DETECTION.chaseFatigue) / DETECTION.fatigueLerp, 0, 1
+      );
+      const speed = THREE.MathUtils.lerp(DETECTION.runSpeed, DETECTION.jogSpeed, fatigue);
+
+      // Prediction: lead player's position so they can't simply outrun in a straight line
+      let targetX, targetZ;
+      if (inCone) {
+        targetX = player.pos.x + player.vel.x * DETECTION.predictTime;
+        targetZ = player.pos.z + player.vel.z * DETECTION.predictTime;
+        targetX = THREE.MathUtils.clamp(targetX, -CFG.room.halfW + 0.5, CFG.room.halfW - 0.5);
+        targetZ = THREE.MathUtils.clamp(targetZ, -CFG.room.halfD + 0.5, CFG.room.halfD - 0.5);
+      } else {
+        targetX = enemy.lastKnownPos.x;
+        targetZ = enemy.lastKnownPos.z;
+      }
+      const dx = targetX - enemy.group.position.x;
+      const dz = targetZ - enemy.group.position.z;
+      enemy.yaw = turnToward(enemy.yaw, Math.atan2(-dx, -dz), DETECTION.turnSpeed * 3 * dt);
+      moveEnemyToward({ x: targetX, z: targetZ }, speed, dt);
+      break;
+    }
+
+    case SEARCHING: {
+      // Move to overshoot anchor first, then sweep in place
+      const dist = moveEnemyToward(enemy.searchAnchor, DETECTION.walkSpeed * 0.6, dt);
+      if (dist < 0.4) {
+        const step = DETECTION.turnSpeed * 0.4 * dt;
+        enemy.yaw             += step * enemy.searchRotDir;
+        enemy.searchAngleLeft -= step;
+        if (enemy.searchAngleLeft <= 0) {
+          enemy.searchAngleLeft = Math.PI * 2;
+          enemy.searchRotDir   *= -1;
+        }
+      } else {
+        enemy.yaw = turnToward(enemy.yaw, enemy.lastKnownYaw, DETECTION.turnSpeed * dt);
+      }
+      break;
+    }
+  }
+
+  enemy.group.rotation.y = enemy.yaw;
+  enemy.canSee = (enemy.state === CHASING || enemy.state === CONFIRMING) || inCone;
+
+  // ── Visuals ───────────────────────────────────────────────────────────────────
+  const vis = {
+    [PATROL]:       { cone: MAT.cone.clear,      beam: MAT.beam.clear,      spotColor: 0x99bbff, spotInt: 2.5 },
+    [INVESTIGATING]:{ cone: MAT.cone.suspicious, beam: MAT.beam.suspicious, spotColor: 0xddaa00, spotInt: 3.0 },
+    [SUSPICIOUS]:   { cone: MAT.cone.suspicious, beam: MAT.beam.suspicious, spotColor: 0xffcc00, spotInt: 3.5 },
+    [CONFIRMING]:   { cone: MAT.cone.alerted,    beam: MAT.beam.alerted,    spotColor: 0xff8800, spotInt: 4.5 },
+    [CHASING]:      { cone: MAT.cone.alerted,    beam: MAT.beam.alerted,    spotColor: 0xff2200, spotInt: 5.5 },
+    [SEARCHING]:    { cone: MAT.cone.suspicious, beam: MAT.beam.suspicious, spotColor: 0xffaa00, spotInt: 3.0 },
+  }[enemy.state];
+
+  enemy.cone.material       = vis.cone;
+  enemy.beam.material       = vis.beam;
+  enemy.spotlight.color.set(vis.spotColor);
+  enemy.spotlight.intensity = vis.spotInt;
+
+  enemy.spotTarget.position.set(
+    enemy.group.position.x - Math.sin(enemy.yaw) * CFG.enemy.viewDist,
+    CFG.enemy.eyeH,
+    enemy.group.position.z - Math.cos(enemy.yaw) * CFG.enemy.viewDist
+  );
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  INPUT
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const keys = {};
+let pointerLocked = false;
+let gameActive    = false;   // true once the player has clicked in
+let debugMode     = false;
+let dragLast      = null;    // fallback drag-to-look when pointer lock is unavailable
+
+const overlayEl = document.getElementById('overlay');
+
+function enterGame() {
+  gameActive = true;
+  overlayEl.style.display = 'none';
+  // Try pointer lock; iframe/browser may deny it silently
+  renderer.domElement.requestPointerLock();
+}
+
+document.addEventListener('click', () => { if (!gameActive) enterGame(); });
+
+document.addEventListener('pointerlockchange', () => {
+  const wasLocked = pointerLocked;
+  pointerLocked = document.pointerLockElement === renderer.domElement;
+  // Only exit game if pointer lock was held and then lost (user pressed ESC)
+  if (wasLocked && !pointerLocked) {
+    gameActive = false;
+    overlayEl.style.display = 'flex';
+  }
+});
+
+// Fallback: click-and-drag when pointer lock is unavailable (e.g. inside an iframe)
+renderer.domElement.addEventListener('mousedown', e => {
+  if (gameActive) dragLast = { x: e.clientX, y: e.clientY };
+});
+renderer.domElement.addEventListener('mouseup',   () => { dragLast = null; });
+renderer.domElement.addEventListener('mouseleave',() => { dragLast = null; });
+
+document.addEventListener('mousemove', e => {
+  let dx = 0, dy = 0;
+
+  if (pointerLocked) {
+    dx = e.movementX;
+    dy = e.movementY;
+  } else if (gameActive && dragLast) {
+    dx = e.clientX - dragLast.x;
+    dy = e.clientY - dragLast.y;
+    dragLast = { x: e.clientX, y: e.clientY };
+  } else {
+    return;
+  }
+
+  player.yaw -= dx * 0.0022;
+  const ySign = player.invertY ? 1 : -1;
+  player.pitch = THREE.MathUtils.clamp(
+    player.pitch + dy * 0.0022 * ySign,
+    CFG.camera.pitchMin,
+    CFG.camera.pitchMax
+  );
+});
+
+document.addEventListener('keydown', e => {
+  if (!gameActive) return;
+  keys[e.code] = true;
+
+  if (e.code === 'KeyC') {
+    player.crouching = !player.crouching;
+  }
+
+  if (e.code === 'KeyI') {
+    player.invertY = !player.invertY;
+    document.getElementById('hud-invert').textContent =
+      player.invertY ? '[ INVERT Y: ON  ]' : '[ INVERT Y: OFF ]';
+  }
+
+  if (e.code === 'F1') {
+    e.preventDefault();
+    debugMode = !debugMode;
+    enemy.cone.visible = debugMode;
+    document.getElementById('hud-debug').textContent =
+      debugMode ? '[ DEBUG: ON  ]' : '[ DEBUG: OFF ]';
+  }
+
+  if (e.code === 'Digit2') {
+    toggleNightVision();
+  }
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  PLAYER MOVEMENT & COLLISION
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function collideWithRoom(x, z) {
+  const { halfW, halfD } = CFG.room;
+  const { x0, x1 }      = CFG.door;
+  const hw = CFG.player.width / 2 + 0.05;
+
+  x = THREE.MathUtils.clamp(x, -halfW + hw, halfW - hw);
+  z = THREE.MathUtils.clamp(z, -halfD + hw, halfD - hw);
+
+  if (z > halfD - hw) {
+    const inDoorGap = x >= x0 + 0.05 && x <= x1 - 0.05;
+    if (!inDoorGap) z = halfD - hw;
+  }
+
+  return resolveCovers(x, z, hw);
+}
+
+function updatePlayerMovement(dt) {
+  const targetH = player.crouching ? CFG.player.crouchH : CFG.player.standH;
+  player.currentH += (targetH - player.currentH) * Math.min(1, dt * CFG.player.crouchLerp);
+
+  const running = !player.crouching && keys['ShiftLeft'];
+  const speed   = player.crouching ? CFG.player.crouchSpeed
+                : running          ? CFG.player.runSpeed
+                :                    CFG.player.standSpeed;
+  let dx = 0, dz = 0;
+
+  if (keys['KeyW']) { dx -= Math.sin(player.yaw); dz -= Math.cos(player.yaw); }
+  if (keys['KeyS']) { dx += Math.sin(player.yaw); dz += Math.cos(player.yaw); }
+  if (keys['KeyA']) { dx -= Math.cos(player.yaw); dz += Math.sin(player.yaw); }
+  if (keys['KeyD']) { dx += Math.cos(player.yaw); dz -= Math.sin(player.yaw); }
+
+  const mag = Math.sqrt(dx * dx + dz * dz);
+  if (mag > 0) { dx /= mag; dz /= mag; }
+
+  const prevX = player.pos.x, prevZ = player.pos.z;
+
+  const next = collideWithRoom(
+    player.pos.x + dx * speed * dt,
+    player.pos.z + dz * speed * dt
+  );
+  player.pos.x = next.x;
+  player.pos.z = next.z;
+
+  // Velocity used by enemy prediction — smooth with lerp to avoid jitter
+  const rawVX = (player.pos.x - prevX) / dt;
+  const rawVZ = (player.pos.z - prevZ) / dt;
+  player.vel.x = THREE.MathUtils.lerp(player.vel.x, rawVX, 0.25);
+  player.vel.z = THREE.MathUtils.lerp(player.vel.z, rawVZ, 0.25);
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  CAMERA — third person, orbits behind player
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const _camOrigin  = new THREE.Vector3();
+const _camDesired = new THREE.Vector3();
+const _camDir     = new THREE.Vector3();
+const _lookAt     = new THREE.Vector3(0, CFG.player.eyeStand * 0.8, 1); // smoothed look-at target
+
+function updateCamera() {
+  const { pos, yaw, pitch, currentH } = player;
+  const dist = CFG.camera.dist;
+
+  // Pivot point at player's upper body
+  _camOrigin.set(pos.x, pos.y + currentH * 0.85, pos.z);
+
+  // Ideal camera position behind and above the player
+  _camDesired.set(
+    pos.x + Math.sin(yaw) * dist * Math.cos(pitch),
+    Math.max(0.3, pos.y + currentH + Math.sin(pitch) * dist + 0.3),
+    pos.z + Math.cos(yaw) * dist * Math.cos(pitch)
+  );
+
+  // Raycast from pivot toward desired position — pull back if a wall is in the way
+  _camDir.subVectors(_camDesired, _camOrigin);
+  const fullDist = _camDir.length();
+  _camDir.normalize();
+
+  raycaster.set(_camOrigin, _camDir);
+  raycaster.far = fullDist;
+  const hits = raycaster.intersectObjects(occluders, false);
+
+  if (hits.length > 0) {
+    // Place camera just in front of the first wall hit
+    camera.position.copy(_camOrigin).addScaledVector(_camDir, hits[0].distance - 0.1);
+  } else {
+    camera.position.copy(_camDesired);
+  }
+
+  // ── Look-at target ────────────────────────────────────────────────────────────
+  // Problem: camera sits *behind* the player; so does a chasing enemy — the enemy
+  // ends up behind the camera near-plane and gets GPU-clipped regardless of
+  // frustumCulled.  Fix: when the enemy is actively threatening, shift the look-at
+  // point toward the enemy so the camera rotates and pulls it into the frustum.
+  const playerLook = new THREE.Vector3(pos.x, pos.y + currentH * 0.8, pos.z);
+
+  const threatening = enemy.state === EnemyState.CHASING
+                   || enemy.state === EnemyState.CONFIRMING
+                   || enemy.state === EnemyState.SEARCHING;
+
+  let targetLook;
+  if (threatening) {
+    const ep = enemy.group.position;
+    // Blend 35 % toward the enemy — enough to swing the camera without losing
+    // sight of the player.
+    targetLook = new THREE.Vector3(
+      THREE.MathUtils.lerp(pos.x, ep.x, 0.35),
+      pos.y + currentH * 0.8,
+      THREE.MathUtils.lerp(pos.z, ep.z, 0.35)
+    );
+  } else {
+    targetLook = playerLook;
+  }
+
+  // Smooth the transition so the camera doesn't snap
+  _lookAt.lerp(targetLook, 0.08);
+  camera.lookAt(_lookAt);
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  HUD
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const alertEl   = document.getElementById('hud-alert');
+const expBarEl  = document.getElementById('hud-exp-bar');
+const curBarEl  = document.getElementById('hud-cur-bar');
+const stateEl   = document.getElementById('hud-state');
+
+function asciiBar(value, width = 10) {
+  const filled = Math.round(THREE.MathUtils.clamp(value, 0, 1) * width);
+  return '[' + '█'.repeat(filled) + '░'.repeat(width - filled) + ']';
+}
+
+const STATE_CLASS = {
+  [EnemyState.PATROL]:       'state-patrol',
+  [EnemyState.INVESTIGATING]:'state-suspicious',
+  [EnemyState.SUSPICIOUS]:   'state-suspicious',
+  [EnemyState.CONFIRMING]:   'state-suspicious',
+  [EnemyState.CHASING]:      'state-alerted',
+  [EnemyState.SEARCHING]:    'state-suspicious',
+};
+
+const STATE_LABEL = {
+  [EnemyState.PATROL]:       'PATROL',
+  [EnemyState.INVESTIGATING]:'INVESTIGATING...',
+  [EnemyState.SUSPICIOUS]:   'SUSPICIOUS',
+  [EnemyState.CONFIRMING]:   'CONFIRMING...',
+  [EnemyState.CHASING]:      '!! CHASING !!',
+  [EnemyState.SEARCHING]:    'SEARCHING...',
+};
+
+const stanceEl = document.getElementById('hud-stance');
+
+function updateHUD() {
+  const { state, curiosity, exposure } = enemy;
+
+  stanceEl.textContent = player.crouching          ? '[ CROUCHING ]'
+                       : keys['ShiftLeft']          ? '[ RUNNING ]'
+                       :                              '[ STANDING ]';
+
+  expBarEl.textContent = asciiBar(exposure);
+  curBarEl.textContent = asciiBar(curiosity);
+
+  stateEl.textContent = 'STATE: ' + STATE_LABEL[state];
+  stateEl.className   = STATE_CLASS[state];
+
+  const nowDetected = (state === EnemyState.CHASING);
+  if (nowDetected !== player.detected) {
+    player.detected       = nowDetected;
+    alertEl.textContent   = nowDetected ? '⚠  DETECTED' : '';
+  }
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  NIGHT VISION — fullscreen post-process with goggle on/off transition
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// nvProgress: 0 = fully off, 1 = fully on. Drives all transition effects.
+let nvProgress  = 0;
+let nvWantOn    = false;   // whether the player has requested NV active
+let nvRendering = false;   // whether we're currently routing through the shader
+
+const NV_ON_SPEED  = 2.2;  // progress units/sec turning on  (~0.45 s total)
+const NV_OFF_SPEED = 3.0;  // progress units/sec turning off (~0.33 s total)
+
+function toggleNightVision() {
+  nvWantOn = !nvWantOn;
+  if (nvWantOn) nvRendering = true; // begin shader render immediately so turn-on anim shows
+  document.getElementById('hud-nv').textContent = nvWantOn ? '[ NV: ON  ]' : '[ NV: OFF ]';
+}
+
+const nvTarget = new THREE.WebGLRenderTarget(
+  window.innerWidth, window.innerHeight,
+  { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat }
+);
+
+const nvMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    tDiffuse:     { value: nvTarget.texture },
+    uTime:        { value: 0 },
+    uTransition:  { value: 0 }, // 0=off, 1=fully on
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = vec4(position, 1.0); }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform float uTransition;  // 0 = just activated, 1 = fully stable
+    varying vec2 vUv;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    }
+
+    void main() {
+      float t = uTransition;
+
+      vec4 src = texture2D(tDiffuse, vUv);
+      float lum = dot(src.rgb, vec3(0.299, 0.587, 0.114));
+
+      // ── Amplify — goggles boost existing photons aggressively
+      lum = pow(lum * 2.4, 0.50);
+
+      // ── Sensor warm-up static: heavy at start, gone by ~35% progress
+      float staticAmt = pow(max(0.0, 1.0 - t * 2.85), 2.0);
+      float staticNoise = hash(vUv * 120.0 + fract(uTime * 11.3));
+      lum = mix(lum, staticNoise, staticAmt * 0.92);
+
+      // ── Green phosphor flash at moment of activation (peaks around t≈0.08)
+      float flash = smoothstep(0.0, 0.06, t) * smoothstep(0.35, 0.06, t);
+      lum = clamp(lum + flash * 1.6, 0.0, 1.5);
+
+      // ── Steady film grain (always present, stronger during transition)
+      float grainAmt = mix(0.13, 0.05, t);
+      float grain = (hash(vUv + fract(uTime * 0.07)) - 0.5) * grainAmt;
+      lum = clamp(lum + grain, 0.0, 1.0);
+
+      // ── Green phosphor tint (AN/PVS-14 classic)
+      vec3 nv = vec3(lum * 0.18, lum, lum * 0.25);
+
+      // ── Circular iris / vignette — opens like a mechanical aperture
+      vec2 uv2 = vUv * 2.0 - 1.0;
+      float dist = length(uv2);
+      float irisInner = mix(0.0, 0.58, t);
+      float irisOuter = mix(0.0, 1.08, t);
+      float vignette = smoothstep(irisOuter, irisInner, dist);
+      nv *= vignette;
+
+      // ── Scanlines (fade in with transition)
+      nv *= 1.0 - 0.035 * sin(vUv.y * 900.0) * t;
+
+      gl_FragColor = vec4(nv, 1.0);
+    }
+  `,
+  depthWrite: false,
+});
+
+const nvQuad   = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), nvMaterial);
+nvQuad.frustumCulled = false;
+const nvScene  = new THREE.Scene();
+const nvCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+nvScene.add(nvQuad);
+
+window.addEventListener('resize', () => nvTarget.setSize(window.innerWidth, window.innerHeight));
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  GAME LOOP
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const clock = new THREE.Clock();
+
+function tick() {
+  requestAnimationFrame(tick);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  updatePlayerMovement(dt);
+  updateEnemy(dt);
+  updatePlayerMesh();
+  updateCamera();
+  updateHUD();
+
+  // Animate NV transition progress
+  if (nvWantOn && nvProgress < 1) {
+    nvProgress = Math.min(1, nvProgress + NV_ON_SPEED * dt);
+  } else if (!nvWantOn && nvProgress > 0) {
+    nvProgress = Math.max(0, nvProgress - NV_OFF_SPEED * dt);
+    if (nvProgress === 0) nvRendering = false; // stop shader once fully off
+  }
+  nvMaterial.uniforms.uTransition.value = nvProgress;
+  nvMaterial.uniforms.uTime.value       = clock.elapsedTime;
+
+  if (nvRendering) {
+    renderer.setRenderTarget(nvTarget);
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(null);
+    renderer.render(nvScene, nvCamera);
+  } else {
+    renderer.setRenderTarget(null);
+    renderer.render(scene, camera);
+  }
+}
+
+tick();
+</script>
+</body>
+</html>
